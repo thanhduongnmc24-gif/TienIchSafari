@@ -1,168 +1,331 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Alert,
   AppState,
+  Keyboard,
+  NativeEventEmitter,
+  NativeModules,
   SafeAreaView,
-  View,
+  StyleSheet,
   Text,
   TextInput,
   TouchableOpacity,
-  StyleSheet,
-  Keyboard,
-  Switch
+  View,
 } from "react-native";
+import AsyncStorage from "@react-native-async-storage/async-storage";
 import { StatusBar } from "expo-status-bar";
 import { WebView } from "react-native-webview";
 
+import {
+  FILTER_LIST_CATALOG,
+  fetchAndUpdateFilterLists,
+  parseCustomFilters,
+} from "./src/adblock/filterLists";
+import {
+  buildActiveRuleBundle,
+  extractHostname,
+  getAdBlockInjectedJS,
+  shouldBlockNavigationUrl,
+} from "./src/adblock/blockerScript";
+import AdBlockSheet from "./src/components/AdBlockSheet";
+import DnsExportModal from "./src/components/DnsExportModal";
+
 const HOME_URL = "https://www.google.com";
+const STORAGE_CONFIG_KEY = "@safari2_adblock_config_v1";
+const STORAGE_CACHE_KEY = "@safari2_adblock_cache_v1";
 
-function getBlockNewTabJS(blockEnabled) {
-  return `
-    window.__BLOCK_NEW_TAB_ENABLED__ = ${blockEnabled ? "true" : "false"};
+const DEFAULT_ENABLED_FILTER_IDS = FILTER_LIST_CATALOG.filter(
+  (f) => f.defaultEnabled
+).map((f) => f.id);
 
-    (function() {
-      if (window.__NEW_TAB_BLOCKER_INSTALLED__) {
-        return true;
-      }
+const DEFAULT_CONFIG = {
+  enabled: true,
+  blockRedirectsAndClickjack: true,
+  collapseAdSpaces: true,
+  blockPopupsAndSticky: true,
+  enabledFilterIds: DEFAULT_ENABLED_FILTER_IDS,
+  customFiltersText: "",
+};
 
-      window.__NEW_TAB_BLOCKER_INSTALLED__ = true;
-
-      function findLinkElement(element) {
-        while (element && element !== document) {
-          if (element.tagName && element.tagName.toLowerCase() === "a") {
-            return element;
-          }
-
-          element = element.parentNode;
-        }
-
-        return null;
-      }
-
-      document.addEventListener(
-        "click",
-        function(event) {
-          if (!window.__BLOCK_NEW_TAB_ENABLED__) {
-            return true;
-          }
-
-          var link = findLinkElement(event.target);
-
-          if (!link) {
-            return true;
-          }
-
-          var target = link.getAttribute("target");
-
-          if (target && target.toLowerCase() === "_blank") {
-            event.preventDefault();
-            event.stopPropagation();
-            event.stopImmediatePropagation();
-            return false;
-          }
-
-          return true;
-        },
-        true
-      );
-
-      var originalWindowOpen = window.open;
-
-      window.open = function() {
-        if (window.__BLOCK_NEW_TAB_ENABLED__) {
-          return null;
-        }
-
-        return originalWindowOpen.apply(window, arguments);
-      };
-    })();
-
-    true;
-  `;
-}
+const DEFAULT_CACHE = {
+  updatedAt: null,
+  perListRuleCounts: {},
+  blockedDomains: [],
+  whitelistDomains: [],
+  cosmeticSelectors: [],
+};
 
 export default function App() {
   const webViewRef = useRef(null);
-  const appStateRef = useRef(AppState.currentState);
+  const currentHostRef = useRef(extractHostname(HOME_URL));
 
   const [inputUrl, setInputUrl] = useState(HOME_URL);
   const [currentUrl, setCurrentUrl] = useState(HOME_URL);
-  const [blockEnabled, setBlockEnabled] = useState(true);
+  const [canGoBack, setCanGoBack] = useState(false);
   const [webViewKey, setWebViewKey] = useState(1);
 
-  useEffect(() => {
-    const subscription = AppState.addEventListener("change", handleAppStateChange);
+  const [config, setConfig] = useState(DEFAULT_CONFIG);
+  const [filterCache, setFilterCache] = useState(DEFAULT_CACHE);
+  const [configLoaded, setConfigLoaded] = useState(false);
 
+  const [pageBlockedCount, setPageBlockedCount] = useState(0);
+  const [sessionBlockedCount, setSessionBlockedCount] = useState(0);
+
+  const [adBlockVisible, setAdBlockVisible] = useState(false);
+  const [dnsModalVisible, setDnsModalVisible] = useState(false);
+  const [isUpdatingFilters, setIsUpdatingFilters] = useState(false);
+
+  // Load persisted AdBlock config & cached filter rules
+  useEffect(() => {
+    let mounted = true;
+    (async () => {
+      try {
+        const [rawCfg, rawCache] = await Promise.all([
+          AsyncStorage.getItem(STORAGE_CONFIG_KEY),
+          AsyncStorage.getItem(STORAGE_CACHE_KEY),
+        ]);
+        if (mounted && rawCfg) {
+          const parsed = JSON.parse(rawCfg);
+          setConfig({ ...DEFAULT_CONFIG, ...parsed });
+        }
+        if (mounted && rawCache) {
+          const parsedCache = JSON.parse(rawCache);
+          setFilterCache({ ...DEFAULT_CACHE, ...parsedCache });
+        }
+      } catch (_e) {
+        // Fallback to defaults silently
+      } finally {
+        if (mounted) setConfigLoaded(true);
+      }
+    })();
     return () => {
-      subscription.remove();
+      mounted = false;
     };
   }, []);
 
-  function handleAppStateChange(nextAppState) {
-    const previousAppState = appStateRef.current;
-    appStateRef.current = nextAppState;
+  // Persist config changes
+  useEffect(() => {
+    if (!configLoaded) return;
+    AsyncStorage.setItem(STORAGE_CONFIG_KEY, JSON.stringify(config)).catch(() => {});
+  }, [config, configLoaded]);
 
-    if (
-      previousAppState === "active" &&
-      (nextAppState === "inactive" || nextAppState === "background")
-    ) {
-      clearBrowserSession();
+  // Screen-lock-only session exit: switching apps / Control Center keeps the webpage intact!
+  useEffect(() => {
+    const nativeMod = NativeModules.Safari2Native;
+    let lockSubscription = null;
+
+    if (nativeMod) {
+      const emitter = new NativeEventEmitter(nativeMod);
+      lockSubscription = emitter.addListener("onScreenLocked", () => {
+        clearBrowserSession();
+      });
     }
-  }
+
+    const appStateSub = AppState.addEventListener("change", async (nextState) => {
+      if (nextState === "active" && nativeMod && typeof nativeMod.consumeDidLock === "function") {
+        try {
+          const wasLocked = await nativeMod.consumeDidLock();
+          if (wasLocked) {
+            clearBrowserSession();
+          }
+        } catch (_e) {}
+      }
+    });
+
+    return () => {
+      if (lockSubscription) lockSubscription.remove();
+      appStateSub.remove();
+    };
+  }, []);
 
   function clearBrowserSession() {
     Keyboard.dismiss();
-
+    setAdBlockVisible(false);
+    setDnsModalVisible(false);
     setInputUrl(HOME_URL);
     setCurrentUrl(HOME_URL);
-    setBlockEnabled(true);
+    currentHostRef.current = extractHostname(HOME_URL);
+    setCanGoBack(false);
+    setPageBlockedCount(0);
+    setSessionBlockedCount(0);
     setWebViewKey((oldKey) => oldKey + 1);
   }
 
-  function normalizeUrl(url) {
-    const trimmed = url.trim();
+  const customParsed = useMemo(
+    () => parseCustomFilters(config.customFiltersText),
+    [config.customFiltersText]
+  );
 
+  const ruleBundle = useMemo(
+    () =>
+      buildActiveRuleBundle({
+        remoteDomains: filterCache.blockedDomains,
+        remoteWhitelist: filterCache.whitelistDomains,
+        remoteCosmetic: filterCache.cosmeticSelectors,
+        customParsed,
+      }),
+    [filterCache, customParsed]
+  );
+
+  const injectedJS = useMemo(
+    () => getAdBlockInjectedJS(config, ruleBundle),
+    [config, ruleBundle]
+  );
+
+  const totalRuleCount = useMemo(() => {
+    let total = 0;
+    for (const item of FILTER_LIST_CATALOG) {
+      if (config.enabledFilterIds.includes(item.id)) {
+        const cachedCount =
+          filterCache.perListRuleCounts && filterCache.perListRuleCounts[item.id];
+        total += cachedCount || item.defaultRules;
+      }
+    }
+    total += customParsed.count;
+    return total;
+  }, [config.enabledFilterIds, filterCache.perListRuleCounts, customParsed.count]);
+
+  // Re-inject live when settings change
+  useEffect(() => {
+    if (!configLoaded) return;
+    const timer = setTimeout(() => {
+      webViewRef.current?.injectJavaScript(injectedJS);
+    }, 80);
+    return () => clearTimeout(timer);
+  }, [injectedJS, configLoaded]);
+
+  function normalizeUrl(raw) {
+    const trimmed = (raw || "").trim();
     if (!trimmed) {
       return HOME_URL;
     }
-
-    if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {
+    if (/^https?:\/\//i.test(trimmed)) {
       return trimmed;
     }
-
+    // If user typed spaces or no dot, treat as Google search query
+    if (trimmed.includes(" ") || !trimmed.includes(".")) {
+      return `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`;
+    }
     return `https://${trimmed}`;
   }
 
   function openUrl() {
     const nextUrl = normalizeUrl(inputUrl);
-
     Keyboard.dismiss();
+    setPageBlockedCount(0);
+    currentHostRef.current = extractHostname(nextUrl);
     setCurrentUrl(nextUrl);
   }
 
   function handleShouldStartLoadWithRequest(request) {
     const url = request.url || "";
-
-    if (!blockEnabled) {
-      return true;
-    }
-
-    if (url === "about:blank") {
+    if (shouldBlockNavigationUrl(url, currentHostRef.current, config, ruleBundle)) {
+      setPageBlockedCount((c) => c + 1);
+      setSessionBlockedCount((c) => c + 1);
       return false;
     }
-
     return true;
   }
 
-  function reload() {
-    webViewRef.current?.reload();
+  function handleWebMessage(event) {
+    try {
+      const data = JSON.parse(event.nativeEvent.data);
+      if (data && data.type === "AD_BLOCKED" && data.count > 0) {
+        setPageBlockedCount((c) => c + data.count);
+        setSessionBlockedCount((c) => c + data.count);
+      }
+    } catch (_e) {}
   }
 
-  function toggleBlock(value) {
-    setBlockEnabled(value);
+  function handleNavigationStateChange(navState) {
+    if (navState && navState.url) {
+      const nextHost = extractHostname(navState.url);
+      if (nextHost && nextHost !== currentHostRef.current) {
+        currentHostRef.current = nextHost;
+        setPageBlockedCount(0);
+      }
+      setInputUrl(navState.url);
+    }
+    setCanGoBack(Boolean(navState && navState.canGoBack));
+  }
 
+  function handleToggleMaster(value) {
+    setConfig((prev) => ({ ...prev, enabled: value }));
+  }
+
+  function handleToggleShield(key, value) {
+    setConfig((prev) => ({ ...prev, [key]: value }));
+  }
+
+  function handleToggleFilterList(listId, enabled) {
+    setConfig((prev) => {
+      const exists = prev.enabledFilterIds.includes(listId);
+      let nextIds = prev.enabledFilterIds;
+      if (enabled && !exists) {
+        nextIds = [...prev.enabledFilterIds, listId];
+      } else if (!enabled && exists) {
+        nextIds = prev.enabledFilterIds.filter((id) => id !== listId);
+      }
+      return { ...prev, enabledFilterIds: nextIds };
+    });
+  }
+
+  function handleApplyMinimalMode() {
+    setConfig((prev) => ({
+      ...prev,
+      enabled: true,
+      blockRedirectsAndClickjack: false,
+      collapseAdSpaces: false,
+      blockPopupsAndSticky: false,
+      enabledFilterIds: ["ublock-ads"],
+    }));
+    Alert.alert(
+      "Đã bật Chế độ Tối giản",
+      "Đã tắt các lá chắn nâng cao và chỉ giữ duy nhất bộ lọc uBlock filters – Ads."
+    );
+  }
+
+  async function handleUpdateFilters() {
+    if (isUpdatingFilters) return;
+    setIsUpdatingFilters(true);
+    try {
+      const result = await fetchAndUpdateFilterLists(config.enabledFilterIds);
+      const nextCache = {
+        updatedAt: result.updatedAt,
+        perListRuleCounts: {
+          ...(filterCache.perListRuleCounts || {}),
+          ...result.perListRuleCounts,
+        },
+        blockedDomains: result.blockedDomains,
+        whitelistDomains: result.whitelistDomains,
+        cosmeticSelectors: result.cosmeticSelectors,
+      };
+      setFilterCache(nextCache);
+      await AsyncStorage.setItem(STORAGE_CACHE_KEY, JSON.stringify(nextCache));
+      Alert.alert(
+        "Cập nhật hoàn tất",
+        `Đã đồng bộ ${result.successCount}/${result.totalAttempted} bộ lọc quảng cáo.`
+      );
+    } catch (_err) {
+      Alert.alert(
+        "Cập nhật thất bại",
+        "Không thể tải bộ lọc lúc này. Ứng dụng vẫn đang dùng bộ lọc đã lưu."
+      );
+    } finally {
+      setIsUpdatingFilters(false);
+    }
+  }
+
+  function handleSaveCustomFilters(nextText) {
+    setConfig((prev) => ({ ...prev, customFiltersText: nextText }));
+    Alert.alert("Đã lưu", "Bộ lọc cá nhân đã được áp dụng ngay lập tức.");
+  }
+
+  function handleOpenDnsFromSheet() {
+    setAdBlockVisible(false);
     setTimeout(() => {
-      webViewRef.current?.injectJavaScript(getBlockNewTabJS(value));
-    }, 100);
+      setDnsModalVisible(true);
+    }, 260);
   }
 
   return (
@@ -179,36 +342,53 @@ export default function App() {
         domStorageEnabled={true}
         sharedCookiesEnabled={false}
         thirdPartyCookiesEnabled={false}
-        javaScriptCanOpenWindowsAutomatically={true}
-        setSupportMultipleWindows={!blockEnabled}
+        javaScriptCanOpenWindowsAutomatically={false}
+        setSupportMultipleWindows={!(config.enabled && config.blockRedirectsAndClickjack)}
         allowsBackForwardNavigationGestures={true}
+        allowsInlineMediaPlayback={true}
         incognito={true}
         cacheEnabled={false}
-        injectedJavaScriptBeforeContentLoaded={getBlockNewTabJS(blockEnabled)}
-        injectedJavaScript={getBlockNewTabJS(blockEnabled)}
+        injectedJavaScriptBeforeContentLoaded={injectedJS}
+        injectedJavaScript={injectedJS}
         onShouldStartLoadWithRequest={handleShouldStartLoadWithRequest}
-        onNavigationStateChange={(navState) => {
-          setInputUrl(navState.url);
-        }}
+        onNavigationStateChange={handleNavigationStateChange}
+        onMessage={handleWebMessage}
         startInLoadingState={true}
       />
 
       <View style={styles.bottomBar}>
-        <TouchableOpacity style={styles.iconButton} onPress={reload}>
-          <Text style={styles.iconButtonText}>⟳</Text>
+        <TouchableOpacity
+          style={[styles.iconButton, !canGoBack && styles.iconButtonDisabled]}
+          onPress={() => webViewRef.current?.goBack()}
+          disabled={!canGoBack}
+        >
+          <Text style={styles.iconButtonText}>‹</Text>
         </TouchableOpacity>
 
-        <View style={styles.switchBox}>
-          <Switch
-            value={blockEnabled}
-            onValueChange={toggleBlock}
-            trackColor={{
-              false: "#c9b99a",
-              true: "#8b5e34"
-            }}
-            thumbColor="#ffffff"
-          />
-        </View>
+        <TouchableOpacity
+          style={styles.iconButton}
+          onPress={() => webViewRef.current?.reload()}
+        >
+          <Text style={styles.reloadButtonText}>⟳</Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={[
+            styles.shieldPill,
+            config.enabled ? styles.shieldPillOn : styles.shieldPillOff,
+          ]}
+          onPress={() => setAdBlockVisible(true)}
+        >
+          <Text style={styles.shieldPillIcon}>🛡</Text>
+          <Text style={styles.shieldPillCount}>{pageBlockedCount}</Text>
+        </TouchableOpacity>
+
+        <TouchableOpacity
+          style={styles.dnsQuickButton}
+          onPress={() => setDnsModalVisible(true)}
+        >
+          <Text style={styles.dnsQuickText}>DNS</Text>
+        </TouchableOpacity>
 
         <TextInput
           style={styles.input}
@@ -218,6 +398,7 @@ export default function App() {
           autoCorrect={false}
           keyboardType="url"
           placeholder="Nhập link..."
+          placeholderTextColor="#9c8a70"
           returnKeyType="go"
           onSubmitEditing={openUrl}
           selectTextOnFocus={true}
@@ -227,6 +408,33 @@ export default function App() {
           <Text style={styles.openButtonText}>Mở</Text>
         </TouchableOpacity>
       </View>
+
+      <AdBlockSheet
+        visible={adBlockVisible}
+        onClose={() => setAdBlockVisible(false)}
+        config={config}
+        onToggleMaster={handleToggleMaster}
+        onToggleShield={handleToggleShield}
+        onToggleFilterList={handleToggleFilterList}
+        onApplyMinimalMode={handleApplyMinimalMode}
+        onUpdateFilters={handleUpdateFilters}
+        isUpdatingFilters={isUpdatingFilters}
+        lastUpdatedAt={filterCache.updatedAt}
+        pageBlockedCount={pageBlockedCount}
+        sessionBlockedCount={sessionBlockedCount}
+        totalRuleCount={totalRuleCount}
+        enabledFilterCount={config.enabledFilterIds.length}
+        perListRuleCounts={filterCache.perListRuleCounts}
+        customFiltersText={config.customFiltersText}
+        onSaveCustomFilters={handleSaveCustomFilters}
+        currentHostname={currentHostRef.current}
+        onOpenDnsModal={handleOpenDnsFromSheet}
+      />
+
+      <DnsExportModal
+        visible={dnsModalVisible}
+        onClose={() => setDnsModalVisible(false)}
+      />
     </SafeAreaView>
   );
 }
@@ -234,44 +442,82 @@ export default function App() {
 const styles = StyleSheet.create({
   container: {
     flex: 1,
-    backgroundColor: "#ffffff"
+    backgroundColor: "#ffffff",
   },
   webview: {
     flex: 1,
-    backgroundColor: "#ffffff"
+    backgroundColor: "#ffffff",
   },
   bottomBar: {
-    minHeight: 46,
+    minHeight: 48,
     flexDirection: "row",
     alignItems: "center",
     paddingHorizontal: 6,
-    paddingTop: 5,
-    paddingBottom: 5,
+    paddingTop: 6,
+    paddingBottom: 6,
     backgroundColor: "#fff8ea",
     borderTopWidth: 1,
     borderTopColor: "#eadfca",
-    gap: 5
+    gap: 5,
   },
   iconButton: {
-    width: 32,
+    width: 30,
     height: 32,
     borderRadius: 9,
     backgroundColor: "#8b5e34",
     alignItems: "center",
-    justifyContent: "center"
+    justifyContent: "center",
+  },
+  iconButtonDisabled: {
+    opacity: 0.4,
   },
   iconButtonText: {
     color: "#ffffff",
-    fontSize: 20,
-    lineHeight: 22,
-    fontWeight: "900"
+    fontSize: 22,
+    lineHeight: 24,
+    fontWeight: "700",
   },
-  switchBox: {
-    width: 44,
-    height: 32,
+  reloadButtonText: {
+    color: "#ffffff",
+    fontSize: 18,
+    lineHeight: 20,
+    fontWeight: "900",
+  },
+  shieldPill: {
+    flexDirection: "row",
     alignItems: "center",
     justifyContent: "center",
-    transform: [{ scaleX: 0.7 }, { scaleY: 0.7 }]
+    height: 32,
+    paddingHorizontal: 7,
+    borderRadius: 9,
+    gap: 3,
+  },
+  shieldPillOn: {
+    backgroundColor: "#1e293b",
+  },
+  shieldPillOff: {
+    backgroundColor: "#94a3b8",
+  },
+  shieldPillIcon: {
+    fontSize: 13,
+  },
+  shieldPillCount: {
+    color: "#f87171",
+    fontSize: 11.5,
+    fontWeight: "800",
+  },
+  dnsQuickButton: {
+    height: 32,
+    paddingHorizontal: 7,
+    borderRadius: 9,
+    backgroundColor: "#2563eb",
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  dnsQuickText: {
+    color: "#ffffff",
+    fontSize: 10.5,
+    fontWeight: "800",
   },
   input: {
     flex: 1,
@@ -282,7 +528,7 @@ const styles = StyleSheet.create({
     borderRadius: 9,
     backgroundColor: "#ffffff",
     color: "#2f2418",
-    fontSize: 12
+    fontSize: 12,
   },
   openButton: {
     width: 36,
@@ -290,11 +536,11 @@ const styles = StyleSheet.create({
     borderRadius: 9,
     backgroundColor: "#8b5e34",
     alignItems: "center",
-    justifyContent: "center"
+    justifyContent: "center",
   },
   openButtonText: {
     color: "#ffffff",
     fontSize: 12,
-    fontWeight: "900"
-  }
+    fontWeight: "900",
+  },
 });
