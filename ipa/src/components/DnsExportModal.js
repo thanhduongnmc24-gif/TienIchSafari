@@ -18,12 +18,39 @@ import { DNS_PROVIDERS, buildDnsMobileConfig } from "../dns/mobileConfig";
 export default function DnsExportModal({ visible, onClose }) {
   const [selectedId, setSelectedId] = useState("adguard");
   const [customInput, setCustomInput] = useState("");
-  const [exporting, setExporting] = useState(false);
+  const [busyAction, setBusyAction] = useState(null); // "install" | "share" | null
 
-  async function handleExport() {
-    setExporting(true);
+  async function handleInstallDirect() {
+    setBusyAction("install");
     try {
-      const { filename, xml, serverUrl } = buildDnsMobileConfig({
+      const { filename, xml } = buildDnsMobileConfig({
+        providerId: selectedId,
+        customInput,
+      });
+
+      const nativeMod = NativeModules.Safari2Native;
+      if (nativeMod && typeof nativeMod.installMobileConfigInSettings === "function") {
+        await nativeMod.installMobileConfigInSettings(filename, xml);
+      } else {
+        Alert.alert(
+          "Cần bản build IPA trên iPhone",
+          "Tính năng nạp trực tiếp vào Cài đặt chỉ hoạt động trên bản IPA đã cài trên iPhone."
+        );
+      }
+    } catch (err) {
+      Alert.alert(
+        "Không thể nạp hồ sơ DNS",
+        err && err.message ? err.message : "Đã xảy ra lỗi khi tạo hồ sơ .mobileconfig."
+      );
+    } finally {
+      setBusyAction(null);
+    }
+  }
+
+  async function handleShareToOtherDevice() {
+    setBusyAction("share");
+    try {
+      const { filename, xml } = buildDnsMobileConfig({
         providerId: selectedId,
         customInput,
       });
@@ -37,18 +64,13 @@ export default function DnsExportModal({ visible, onClose }) {
           message: xml,
         });
       }
-
-      Alert.alert(
-        "Đã tạo file DNS",
-        `Đã xuất ${filename} (${serverUrl}).\n\nChọn "Lưu vào Tệp", mở file trong app Tệp rồi vào Cài đặt → Đã tải về hồ sơ để cài đặt.`
-      );
     } catch (err) {
       Alert.alert(
-        "Không thể xuất file DNS",
-        err && err.message ? err.message : "Đã xảy ra lỗi khi tạo hồ sơ .mobileconfig."
+        "Không thể chia sẻ file DNS",
+        err && err.message ? err.message : "Đã xảy ra lỗi khi xuất file .mobileconfig."
       );
     } finally {
-      setExporting(false);
+      setBusyAction(null);
     }
   }
 
@@ -79,7 +101,7 @@ export default function DnsExportModal({ visible, onClose }) {
               <View style={{ flex: 1 }}>
                 <Text style={styles.headerTitle}>DNS Chặn Quảng Cáo iPhone</Text>
                 <Text style={styles.headerSubtitle}>
-                  Xuất hồ sơ .mobileconfig cho mọi app trên máy
+                  Thêm thẳng vào Cài đặt hoặc chia sẻ cho máy khác
                 </Text>
               </View>
             </View>
@@ -142,29 +164,40 @@ export default function DnsExportModal({ visible, onClose }) {
             )}
 
             <TouchableOpacity
-              style={styles.exportButton}
-              onPress={handleExport}
-              disabled={exporting}
+              style={styles.installButton}
+              onPress={handleInstallDirect}
+              disabled={busyAction !== null}
             >
-              {exporting ? (
+              {busyAction === "install" ? (
                 <ActivityIndicator size="small" color="#ffffff" />
               ) : (
-                <Text style={styles.exportButtonText}>
-                  Xuất file DNS (.mobileconfig)
+                <Text style={styles.installButtonText}>
+                  Thêm vào Cài đặt iPhone ngay
+                </Text>
+              )}
+            </TouchableOpacity>
+
+            <TouchableOpacity
+              style={styles.shareButton}
+              onPress={handleShareToOtherDevice}
+              disabled={busyAction !== null}
+            >
+              {busyAction === "share" ? (
+                <ActivityIndicator size="small" color="#e2e8f0" />
+              ) : (
+                <Text style={styles.shareButtonText}>
+                  Chia sẻ file .mobileconfig cho máy khác
                 </Text>
               )}
             </TouchableOpacity>
 
             <View style={styles.guideCard}>
-              <Text style={styles.guideTitle}>Cách cài đặt trên iPhone (3 bước)</Text>
+              <Text style={styles.guideTitle}>Cách cài cực nhanh (2 bước)</Text>
               <Text style={styles.guideStep}>
-                1. Bấm nút "Xuất file DNS (.mobileconfig)" ở trên rồi chọn "Lưu vào Tệp" (Save to Files).
+                1. Bấm "Thêm vào Cài đặt iPhone ngay" → Safari sẽ mở lên và hiện thông báo tải hồ sơ, bạn bấm Cho phép (Allow).
               </Text>
               <Text style={styles.guideStep}>
-                2. Mở ứng dụng Tệp (Files) và chạm vào file .mobileconfig vừa lưu để nạp hồ sơ.
-              </Text>
-              <Text style={styles.guideStep}>
-                3. Vào Cài đặt → Đã tải về hồ sơ (hoặc Cài đặt chung → Quản lý VPN & Thiết bị) → bấm Cài đặt.
+                2. Mở Cài đặt (Settings) → chạm ngay dòng "Đã tải về hồ sơ" ở trên cùng → bấm Cài đặt.
               </Text>
             </View>
           </ScrollView>
@@ -348,7 +381,7 @@ const styles = StyleSheet.create({
     height: 40,
     fontSize: 13,
   },
-  exportButton: {
+  installButton: {
     backgroundColor: "#2563eb",
     borderRadius: 14,
     height: 48,
@@ -356,10 +389,24 @@ const styles = StyleSheet.create({
     justifyContent: "center",
     marginTop: 4,
   },
-  exportButtonText: {
+  installButtonText: {
     color: "#ffffff",
     fontSize: 15,
     fontWeight: "700",
+  },
+  shareButton: {
+    backgroundColor: "#1e2534",
+    borderRadius: 14,
+    height: 44,
+    alignItems: "center",
+    justifyContent: "center",
+    borderWidth: 1,
+    borderColor: "#334155",
+  },
+  shareButtonText: {
+    color: "#e2e8f0",
+    fontSize: 14,
+    fontWeight: "600",
   },
   guideCard: {
     backgroundColor: "#161b26",

@@ -18,6 +18,11 @@ const NATIVE_MODULE_SOURCE = `//
 #import <CoreFoundation/CoreFoundation.h>
 #import <React/RCTBridgeModule.h>
 #import <React/RCTEventEmitter.h>
+#import <sys/socket.h>
+#import <netinet/in.h>
+#import <arpa/inet.h>
+#import <sys/select.h>
+#import <unistd.h>
 
 @interface Safari2NativeModule : RCTEventEmitter <RCTBridgeModule>
 @property (nonatomic, assign) BOOL hasListeners;
@@ -35,6 +40,19 @@ static void Safari2ScreenLockCallback(CFNotificationCenterRef center,
   }
   Safari2NativeModule *module = (__bridge Safari2NativeModule *)observer;
   [module handleNativeScreenLock:@"darwin_lockcomplete"];
+}
+
+static void Safari2SendAll(int fd, const void *buf, size_t len) {
+  const uint8_t *ptr = (const uint8_t *)buf;
+  size_t remaining = len;
+  while (remaining > 0) {
+    ssize_t sent = send(fd, ptr, remaining, 0);
+    if (sent <= 0) {
+      break;
+    }
+    ptr += sent;
+    remaining -= (size_t)sent;
+  }
 }
 
 @implementation Safari2NativeModule
@@ -169,6 +187,158 @@ RCT_EXPORT_METHOD(consumeDidLock:(RCTPromiseResolveBlock)resolve
   return topVC;
 }
 
+// Install .mobileconfig directly into iPhone Settings via local HTTP server + Safari
+RCT_EXPORT_METHOD(installMobileConfigInSettings:(NSString *)filename
+                  content:(NSString *)content
+                  resolver:(RCTPromiseResolveBlock)resolve
+                  rejecter:(RCTPromiseRejectBlock)reject) {
+  if (!content || content.length == 0) {
+    reject(@"EMPTY_CONTENT", @"DNS profile content is empty", nil);
+    return;
+  }
+
+  NSString *safeName = filename.length > 0 ? [filename lastPathComponent] : @"Safari2-AdBlock-DNS.mobileconfig";
+  if (![safeName hasSuffix:@".mobileconfig"]) {
+    safeName = [safeName stringByAppendingString:@".mobileconfig"];
+  }
+
+  NSData *bodyData = [content dataUsingEncoding:NSUTF8StringEncoding];
+  if (!bodyData) {
+    reject(@"ENCODE_ERROR", @"Could not encode mobileconfig XML", nil);
+    return;
+  }
+
+  int serverFd = socket(AF_INET, SOCK_STREAM, 0);
+  if (serverFd < 0) {
+    reject(@"SOCKET_ERROR", @"Could not create local HTTP socket", nil);
+    return;
+  }
+
+  int opt = 1;
+  setsockopt(serverFd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+  struct sockaddr_in addr;
+  memset(&addr, 0, sizeof(addr));
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  addr.sin_port = htons(0);
+
+  if (bind(serverFd, (struct sockaddr *)&addr, sizeof(addr)) < 0) {
+    close(serverFd);
+    reject(@"BIND_ERROR", @"Could not bind local HTTP port", nil);
+    return;
+  }
+
+  if (listen(serverFd, 8) < 0) {
+    close(serverFd);
+    reject(@"LISTEN_ERROR", @"Could not listen on local HTTP port", nil);
+    return;
+  }
+
+  struct sockaddr_in boundAddr;
+  socklen_t boundLen = sizeof(boundAddr);
+  if (getsockname(serverFd, (struct sockaddr *)&boundAddr, &boundLen) < 0) {
+    close(serverFd);
+    reject(@"PORT_ERROR", @"Could not read local HTTP port", nil);
+    return;
+  }
+  uint16_t port = ntohs(boundAddr.sin_port);
+
+  __block UIBackgroundTaskIdentifier bgTask = UIBackgroundTaskInvalid;
+  bgTask = [[UIApplication sharedApplication] beginBackgroundTaskWithExpirationHandler:^{
+    if (bgTask != UIBackgroundTaskInvalid) {
+      [[UIApplication sharedApplication] endBackgroundTask:bgTask];
+      bgTask = UIBackgroundTaskInvalid;
+    }
+  }];
+
+  dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
+    NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:25.0];
+    int servedCount = 0;
+
+    while ([deadline timeIntervalSinceNow] > 0 && servedCount < 3) {
+      fd_set readfds;
+      FD_ZERO(&readfds);
+      FD_SET(serverFd, &readfds);
+
+      struct timeval tv;
+      tv.tv_sec = 1;
+      tv.tv_usec = 0;
+
+      int ready = select(serverFd + 1, &readfds, NULL, NULL, &tv);
+      if (ready <= 0) {
+        continue;
+      }
+
+      struct sockaddr_in clientAddr;
+      socklen_t clientLen = sizeof(clientAddr);
+      int clientFd = accept(serverFd, (struct sockaddr *)&clientAddr, &clientLen);
+      if (clientFd < 0) {
+        continue;
+      }
+
+      char reqBuf[2048];
+      ssize_t n = recv(clientFd, reqBuf, sizeof(reqBuf) - 1, 0);
+      NSString *reqLine = @"";
+      if (n > 0) {
+        reqBuf[n] = '\\0';
+        reqLine = [NSString stringWithUTF8String:reqBuf] ?: @"";
+      }
+
+      if ([reqLine containsString:@"/favicon.ico"]) {
+        const char *notFound = "HTTP/1.1 404 Not Found\\r\\nContent-Length: 0\\r\\nConnection: close\\r\\n\\r\\n";
+        Safari2SendAll(clientFd, notFound, strlen(notFound));
+      } else {
+        NSString *headers = [NSString stringWithFormat:
+          @"HTTP/1.1 200 OK\\r\\n"
+           "Content-Type: application/x-apple-aspen-config\\r\\n"
+           "Content-Disposition: attachment; filename=\\"%@\\"\\r\\n"
+           "Content-Length: %lu\\r\\n"
+           "Cache-Control: no-store\\r\\n"
+           "Connection: close\\r\\n\\r\\n",
+          safeName,
+          (unsigned long)bodyData.length];
+        NSData *headerData = [headers dataUsingEncoding:NSUTF8StringEncoding];
+        Safari2SendAll(clientFd, headerData.bytes, headerData.length);
+        Safari2SendAll(clientFd, bodyData.bytes, bodyData.length);
+        servedCount += 1;
+        // Keep alive briefly in case Safari retries or validates, then exit
+        deadline = [NSDate dateWithTimeIntervalSinceNow:4.0];
+      }
+
+      close(clientFd);
+    }
+
+    close(serverFd);
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (bgTask != UIBackgroundTaskInvalid) {
+        [[UIApplication sharedApplication] endBackgroundTask:bgTask];
+        bgTask = UIBackgroundTaskInvalid;
+      }
+    });
+  });
+
+  NSString *encodedName = [safeName stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLPathAllowedCharacterSet]] ?: safeName;
+  NSString *urlString = [NSString stringWithFormat:@"http://127.0.0.1:%u/%@", port, encodedName];
+  NSURL *installUrl = [NSURL URLWithString:urlString];
+
+  dispatch_async(dispatch_get_main_queue(), ^{
+    [[UIApplication sharedApplication] openURL:installUrl
+                                       options:@{}
+                             completionHandler:^(BOOL success) {
+      if (success) {
+        resolve(@{
+          @"url": urlString,
+          @"filename": safeName
+        });
+      } else {
+        reject(@"OPEN_URL_FAILED", @"Không thể mở Safari để nạp hồ sơ DNS", nil);
+      }
+    }];
+  });
+}
+
+// Share .mobileconfig file via iOS Share Sheet (AirDrop / Zalo / Telegram / other devices)
 RCT_EXPORT_METHOD(exportMobileConfig:(NSString *)filename
                   content:(NSString *)content
                   resolver:(RCTPromiseResolveBlock)resolve

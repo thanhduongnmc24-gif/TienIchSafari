@@ -118,7 +118,7 @@ export const FILTER_LIST_CATALOG = [
   },
 ];
 
-// Core built-in blocked domains so adblocking works immediately offline/first run
+// Core built-in blocked domains (ads, trackers, movie VAST/preroll, popunders, VN ad networks)
 export const CORE_BLOCKED_DOMAINS = [
   "doubleclick.net",
   "googlesyndication.com",
@@ -126,6 +126,8 @@ export const CORE_BLOCKED_DOMAINS = [
   "adservice.google.com",
   "pagead2.googlesyndication.com",
   "tpc.googlesyndication.com",
+  "imasdk.googleapis.com",
+  "2mdn.net",
   "googletagmanager.com",
   "google-analytics.com",
   "analytics.google.com",
@@ -147,6 +149,11 @@ export const CORE_BLOCKED_DOMAINS = [
   "scorecardresearch.com",
   "quantserve.com",
   "zedo.com",
+  "vidoomy.com",
+  "teads.tv",
+  "spotxchange.com",
+  "springserve.com",
+  // Popunder / Movie / Streaming ad networks
   "popads.net",
   "popcash.net",
   "propellerads.com",
@@ -158,6 +165,11 @@ export const CORE_BLOCKED_DOMAINS = [
   "effectivegatecpm.com",
   "exoclick.com",
   "exosrv.com",
+  "exdynsrv.com",
+  "syndication.exdynsrv.com",
+  "realsrv.com",
+  "magsrv.com",
+  "tsyndicate.com",
   "juicyads.com",
   "trafficjunky.net",
   "trafficstars.com",
@@ -166,9 +178,26 @@ export const CORE_BLOCKED_DOMAINS = [
   "ad-maven.com",
   "admaven.com",
   "onclickalgo.com",
+  "onclkds.com",
   "pushame.com",
   "monetag.com",
+  "galaksion.com",
+  "adspyglass.com",
+  "ero-advertising.com",
+  "plugrush.com",
+  "bidgear.com",
+  "adskeeper.com",
+  "adskeeper.co.uk",
+  "vidcpm.com",
+  "acscdn.com",
+  "dtscout.com",
+  "betteradsystem.com",
+  "pushground.com",
+  "richpush.co",
+  "evadav.com",
+  "rollerads.com",
   "a-ads.com",
+  // Vietnam ad networks
   "admicro.vn",
   "vcmedia.vn",
   "eclick.vn",
@@ -191,7 +220,7 @@ export const CORE_BLOCKED_DOMAINS = [
   "ads.tiktok.com",
 ];
 
-// High-precision cosmetic selectors for ad containers (safe for cover images & layout)
+// High-precision cosmetic selectors for ad containers & video pre-roll overlays
 export const CORE_COSMETIC_SELECTORS = [
   "ins.adsbygoogle",
   ".adsbygoogle",
@@ -216,6 +245,13 @@ export const CORE_COSMETIC_SELECTORS = [
   ".ads-floating",
   ".popup-ads",
   ".ad-overlay",
+  ".vast-blocker",
+  ".jw-ad-media-container",
+  ".vjs-ad-control-bar",
+  ".preroll-overlay",
+  "#preroll-overlay",
+  ".video-ad-overlay",
+  ".player-ad-overlay",
 ];
 
 export function formatRuleCount(count) {
@@ -243,10 +279,6 @@ export function formatRelativeUpdateTime(timestamp) {
   return `Cập nhật ${diffDays} ngày trước`;
 }
 
-/**
- * Parse ABP / uBlock / hosts text into compact domain rules + cosmetic selectors
- * while capping stored items to keep WebView injection ultra-fast on iPhone.
- */
 export function parseFilterListText(rawText, limits = { maxDomains: 4500, maxCosmetic: 350 }) {
   const lines = (rawText || "").split(/\r?\n/);
   const blockedDomains = [];
@@ -262,7 +294,6 @@ export function parseFilterListText(rawText, limits = { maxDomains: 4500, maxCos
 
     totalRuleCount += 1;
 
-    // Whitelist domain: @@||example.com^
     if (line.startsWith("@@||")) {
       const m = line.match(/^@@\|\|([a-z0-9.-]+\.[a-z]{2,})[\^/$]?/i);
       if (m && whitelistDomains.length < 400) {
@@ -271,7 +302,6 @@ export function parseFilterListText(rawText, limits = { maxDomains: 4500, maxCos
       continue;
     }
 
-    // Standard uBlock / ABP domain block: ||ads.example.com^
     if (line.startsWith("||")) {
       const m = line.match(/^\|\|([a-z0-9.-]+\.[a-z]{2,})[\^/$]?/i);
       if (m && !line.includes("$elemhide") && blockedDomains.length < limits.maxDomains) {
@@ -280,7 +310,6 @@ export function parseFilterListText(rawText, limits = { maxDomains: 4500, maxCos
       continue;
     }
 
-    // Hosts format: 0.0.0.0 ads.example.com
     if (line.startsWith("0.0.0.0 ") || line.startsWith("127.0.0.1 ")) {
       const parts = line.split(/\s+/);
       if (parts[1] && parts[1].includes(".") && blockedDomains.length < limits.maxDomains) {
@@ -289,7 +318,6 @@ export function parseFilterListText(rawText, limits = { maxDomains: 4500, maxCos
       continue;
     }
 
-    // Global cosmetic selector: ##.ad-box
     if (line.startsWith("##") && !line.startsWith("##+js") && !line.includes(":has(") && !line.includes(":xpath(")) {
       const sel = line.slice(2).trim();
       if (sel && sel.length <= 80 && cosmeticSelectors.length < limits.maxCosmetic) {

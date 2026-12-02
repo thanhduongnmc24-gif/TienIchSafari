@@ -31,6 +31,8 @@ import AdBlockSheet from "./src/components/AdBlockSheet";
 import DnsExportModal from "./src/components/DnsExportModal";
 
 const HOME_URL = "https://www.google.com";
+const SAFARI_IOS_UA =
+  "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1";
 const STORAGE_CONFIG_KEY = "@safari2_adblock_config_v1";
 const STORAGE_CACHE_KEY = "@safari2_adblock_cache_v1";
 
@@ -54,6 +56,18 @@ const DEFAULT_CACHE = {
   whitelistDomains: [],
   cosmeticSelectors: [],
 };
+
+function isLikelyWebUrl(text) {
+  if (!text) return false;
+  if (/^https?:\/\//i.test(text)) return true;
+  if (/\s/.test(text)) return false;
+  // Contains non-ASCII characters (e.g. Vietnamese diacritics) -> treat as search query
+  if (/[^\x20-\x7E]/.test(text)) return false;
+  if (/^localhost(:\d+)?(\/.*)?$/i.test(text)) return true;
+  if (/^\d{1,3}(\.\d{1,3}){3}(:\d+)?(\/.*)?$/.test(text)) return true;
+  // Strict domain check: label.tld with TLD 2..15 letters
+  return /^[a-z0-9-]+(\.[a-z0-9-]+)*\.[a-z]{2,15}(:\d+)?(\/.*)?$/i.test(text);
+}
 
 export default function App() {
   const webViewRef = useRef(null);
@@ -202,11 +216,10 @@ export default function App() {
     if (/^https?:\/\//i.test(trimmed)) {
       return trimmed;
     }
-    // If user typed spaces or no dot, treat as Google search query
-    if (trimmed.includes(" ") || !trimmed.includes(".")) {
-      return `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`;
+    if (isLikelyWebUrl(trimmed)) {
+      return `https://${trimmed}`;
     }
-    return `https://${trimmed}`;
+    return `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`;
   }
 
   function openUrl() {
@@ -328,6 +341,56 @@ export default function App() {
     }, 260);
   }
 
+  function renderWebError(errorDomain, errorCode, errorDesc) {
+    const isTlsError = errorCode === -1200 || errorCode === -1202 || errorCode === -1005;
+    const canTryHttp = currentUrl.startsWith("https://");
+
+    return (
+      <View style={styles.errorContainer}>
+        <Text style={styles.errorTitle}>Không thể tải trang web</Text>
+        <Text style={styles.errorCode}>
+          {errorDomain || "Network"} ({errorCode})
+        </Text>
+        <Text style={styles.errorDesc}>
+          {isTlsError
+            ? "Kết nối TLS/SSL bị gián đoạn hoặc bị nhà mạng chặn. Bạn có thể bật DNS Encrypted (DoH) hoặc thử mở lại."
+            : errorDesc || "Vui lòng kiểm tra kết nối mạng và thử lại."}
+        </Text>
+
+        <View style={styles.errorActions}>
+          <TouchableOpacity
+            style={styles.errorPrimaryBtn}
+            onPress={() => webViewRef.current?.reload()}
+          >
+            <Text style={styles.errorPrimaryText}>Thử tải lại</Text>
+          </TouchableOpacity>
+
+          {isTlsError && (
+            <TouchableOpacity
+              style={styles.errorDnsBtn}
+              onPress={() => setDnsModalVisible(true)}
+            >
+              <Text style={styles.errorPrimaryText}>Cài DNS vượt chặn</Text>
+            </TouchableOpacity>
+          )}
+
+          {canTryHttp && isTlsError && (
+            <TouchableOpacity
+              style={styles.errorSecondaryBtn}
+              onPress={() => {
+                const httpUrl = currentUrl.replace(/^https:\/\//i, "http://");
+                setInputUrl(httpUrl);
+                setCurrentUrl(httpUrl);
+              }}
+            >
+              <Text style={styles.errorSecondaryText}>Thử mở bằng HTTP</Text>
+            </TouchableOpacity>
+          )}
+        </View>
+      </View>
+    );
+  }
+
   return (
     <SafeAreaView style={styles.container}>
       <StatusBar style="dark" />
@@ -336,6 +399,7 @@ export default function App() {
         key={webViewKey}
         ref={webViewRef}
         source={{ uri: currentUrl }}
+        userAgent={SAFARI_IOS_UA}
         style={styles.webview}
         originWhitelist={["*"]}
         javaScriptEnabled={true}
@@ -353,6 +417,7 @@ export default function App() {
         onShouldStartLoadWithRequest={handleShouldStartLoadWithRequest}
         onNavigationStateChange={handleNavigationStateChange}
         onMessage={handleWebMessage}
+        renderError={renderWebError}
         startInLoadingState={true}
       />
 
@@ -396,10 +461,11 @@ export default function App() {
           onChangeText={setInputUrl}
           autoCapitalize="none"
           autoCorrect={false}
-          keyboardType="url"
-          placeholder="Nhập link..."
+          keyboardType="web-search"
+          clearButtonMode="while-editing"
+          placeholder="Tìm kiếm hoặc nhập web..."
           placeholderTextColor="#9c8a70"
-          returnKeyType="go"
+          returnKeyType="search"
           onSubmitEditing={openUrl}
           selectTextOnFocus={true}
         />
@@ -447,6 +513,69 @@ const styles = StyleSheet.create({
   webview: {
     flex: 1,
     backgroundColor: "#ffffff",
+  },
+  errorContainer: {
+    flex: 1,
+    backgroundColor: "#12161f",
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 24,
+  },
+  errorTitle: {
+    color: "#f8fafc",
+    fontSize: 18,
+    fontWeight: "700",
+    marginBottom: 6,
+  },
+  errorCode: {
+    color: "#f87171",
+    fontSize: 12.5,
+    fontWeight: "600",
+    marginBottom: 10,
+  },
+  errorDesc: {
+    color: "#94a3b8",
+    fontSize: 13.5,
+    textAlign: "center",
+    lineHeight: 20,
+    marginBottom: 20,
+  },
+  errorActions: {
+    width: "100%",
+    gap: 10,
+  },
+  errorPrimaryBtn: {
+    backgroundColor: "#8b5e34",
+    borderRadius: 12,
+    height: 44,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  errorDnsBtn: {
+    backgroundColor: "#2563eb",
+    borderRadius: 12,
+    height: 44,
+    alignItems: "center",
+    justifyContent: "center",
+  },
+  errorSecondaryBtn: {
+    backgroundColor: "#1e2534",
+    borderRadius: 12,
+    height: 44,
+    alignItems: "center",
+    justifyContent: "center",
+    borderWidth: 1,
+    borderColor: "#334155",
+  },
+  errorPrimaryText: {
+    color: "#ffffff",
+    fontSize: 14,
+    fontWeight: "700",
+  },
+  errorSecondaryText: {
+    color: "#cbd5e1",
+    fontSize: 14,
+    fontWeight: "600",
   },
   bottomBar: {
     minHeight: 48,

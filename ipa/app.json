@@ -2,7 +2,7 @@
   "expo": {
     "name": "Safari 2",
     "slug": "safari-2",
-    "version": "1.1.0",
+    "version": "1.2.0",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "light",
@@ -11,7 +11,13 @@
     ],
     "ios": {
       "bundleIdentifier": "com.duongnt.safari2",
-      "supportsTablet": true
+      "supportsTablet": true,
+      "infoPlist": {
+        "NSAppTransportSecurity": {
+          "NSAllowsArbitraryLoads": true,
+          "NSAllowsArbitraryLoadsInWebContent": true
+        }
+      }
     }
   }
 }
