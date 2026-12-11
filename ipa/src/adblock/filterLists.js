@@ -40,6 +40,27 @@ export const FILTER_LIST_CATALOG = [
     defaultEnabled: true,
     defaultRules: 2900,
   },
+  // AdGuard DNS (SDNS)
+  {
+    id: "adguard-sdns",
+    group: "AdGuard DNS",
+    name: "AdGuard DNS filter (SDNS)",
+    url: "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/filter.txt",
+    defaultEnabled: true,
+    defaultRules: 115000,
+    maxDomains: 15000,
+    isDnsFilter: true,
+  },
+  {
+    id: "adguard-sdns-popup",
+    group: "AdGuard DNS",
+    name: "AdGuard DNS – Popup Hosts",
+    url: "https://adguardteam.github.io/AdGuardSDNSFilter/Filters/adguard_popup_filter.txt",
+    defaultEnabled: true,
+    defaultRules: 12000,
+    maxDomains: 8000,
+    isDnsFilter: true,
+  },
   // Quảng cáo
   {
     id: "easylist",
@@ -279,10 +300,21 @@ export function formatRelativeUpdateTime(timestamp) {
   return `Cập nhật ${diffDays} ngày trước`;
 }
 
-export function parseFilterListText(rawText, limits = { maxDomains: 4500, maxCosmetic: 350 }) {
+export function parseFilterListText(
+  rawText,
+  limits = { maxDomains: 4500, maxCosmetic: 350, maxWhitelist: 1000, maxWildcards: 120 }
+) {
+  const maxDomains = limits.maxDomains || 4500;
+  const maxCosmetic = limits.maxCosmetic || 350;
+  const maxWhitelist = limits.maxWhitelist || 1000;
+  const maxWildcards = limits.maxWildcards || 120;
+
   const lines = (rawText || "").split(/\r?\n/);
   const blockedDomains = [];
+  const wildcardDomains = [];
   const whitelistDomains = [];
+  const exactWhitelistHosts = [];
+  const wildcardWhitelistDomains = [];
   const cosmeticSelectors = [];
   let totalRuleCount = 0;
 
@@ -294,33 +326,68 @@ export function parseFilterListText(rawText, limits = { maxDomains: 4500, maxCos
 
     totalRuleCount += 1;
 
+    if (line.includes("$badfilter") || line.includes("$elemhide")) {
+      continue;
+    }
+
+    // Subdomain whitelist: @@||domain.com^ or @@||domain.com^|
     if (line.startsWith("@@||")) {
-      const m = line.match(/^@@\|\|([a-z0-9.-]+\.[a-z]{2,})[\^/$]?/i);
-      if (m && whitelistDomains.length < 400) {
-        whitelistDomains.push(m[1].toLowerCase());
+      const m = line.match(/^@@\|\|([a-z0-9.-]+\.[a-z]{2,})(?:\^\|?(?:\$.*)?)?$/i);
+      if (m) {
+        if (whitelistDomains.length < maxWhitelist) {
+          whitelistDomains.push(m[1].toLowerCase());
+        }
+        continue;
+      }
+      const mw = line.match(/^@@\|\|([a-z0-9.*-]+\.[a-z]{2,})(?:\^\|?(?:\$.*)?)?$/i);
+      if (mw && mw[1].includes("*") && wildcardWhitelistDomains.length < maxWildcards) {
+        wildcardWhitelistDomains.push(mw[1].toLowerCase());
       }
       continue;
     }
 
+    // Exact-host whitelist used by AdGuardSDNSFilter: @@|api.taboola.com^|
+    if (line.startsWith("@@|")) {
+      const m = line.match(/^@@\|([a-z0-9.-]+\.[a-z]{2,})(?:\^\|?(?:\$.*)?)?$/i);
+      if (m && exactWhitelistHosts.length < maxWhitelist) {
+        exactWhitelistHosts.push(m[1].toLowerCase());
+      }
+      continue;
+    }
+
+    // Domain blocking rules: ||domain.com^, ||domain.com^|, ||domain.com^$dnsrewrite=...
     if (line.startsWith("||")) {
-      const m = line.match(/^\|\|([a-z0-9.-]+\.[a-z]{2,})[\^/$]?/i);
-      if (m && !line.includes("$elemhide") && blockedDomains.length < limits.maxDomains) {
-        blockedDomains.push(m[1].toLowerCase());
+      const m = line.match(/^\|\|([a-z0-9.-]+\.[a-z]{2,})\^\|?(?:\$.*)?$/i);
+      if (m) {
+        if (blockedDomains.length < maxDomains) {
+          blockedDomains.push(m[1].toLowerCase());
+        }
+        continue;
+      }
+      // Wildcard domain rules: ||mobileanalytics.*.amazonaws.com^
+      const mw = line.match(/^\|\|([a-z0-9.*-]+\.[a-z]{2,})\^\|?(?:\$.*)?$/i);
+      if (mw && mw[1].includes("*") && wildcardDomains.length < maxWildcards) {
+        wildcardDomains.push(mw[1].toLowerCase());
       }
       continue;
     }
 
     if (line.startsWith("0.0.0.0 ") || line.startsWith("127.0.0.1 ")) {
       const parts = line.split(/\s+/);
-      if (parts[1] && parts[1].includes(".") && blockedDomains.length < limits.maxDomains) {
+      if (parts[1] && parts[1].includes(".") && blockedDomains.length < maxDomains) {
         blockedDomains.push(parts[1].toLowerCase());
       }
       continue;
     }
 
-    if (line.startsWith("##") && !line.startsWith("##+js") && !line.includes(":has(") && !line.includes(":xpath(")) {
+    if (
+      line.startsWith("##") &&
+      !line.startsWith("##+js") &&
+      !line.includes(":has(") &&
+      !line.includes(":xpath(")
+    ) {
       const sel = line.slice(2).trim();
-      if (sel && sel.length <= 80 && cosmeticSelectors.length < limits.maxCosmetic) {
+      if (sel && sel.length <= 80 && cosmeticSelectors.length < maxCosmetic) {
         cosmeticSelectors.push(sel);
       }
     }
@@ -329,7 +396,10 @@ export function parseFilterListText(rawText, limits = { maxDomains: 4500, maxCos
   return {
     totalRuleCount,
     blockedDomains,
+    wildcardDomains,
     whitelistDomains,
+    exactWhitelistHosts,
+    wildcardWhitelistDomains,
     cosmeticSelectors,
   };
 }
@@ -337,7 +407,9 @@ export function parseFilterListText(rawText, limits = { maxDomains: 4500, maxCos
 export function parseCustomFilters(rawText) {
   const lines = (rawText || "").split(/\r?\n/);
   const blockedDomains = [];
+  const wildcardDomains = [];
   const whitelistDomains = [];
+  const exactWhitelistHosts = [];
   const cosmeticSelectors = [];
   let count = 0;
 
@@ -351,12 +423,22 @@ export function parseCustomFilters(rawText) {
     if (line.startsWith("@@||")) {
       const m = line.match(/^@@\|\|([a-z0-9.-]+\.[a-z]{2,})/i);
       if (m) whitelistDomains.push(m[1].toLowerCase());
+    } else if (line.startsWith("@@|")) {
+      const m = line.match(/^@@\|([a-z0-9.-]+\.[a-z]{2,})/i);
+      if (m) exactWhitelistHosts.push(m[1].toLowerCase());
     } else if (line.startsWith("@@")) {
       const d = line.slice(2).replace(/^https?:\/\//i, "").split("/")[0].toLowerCase();
       if (d.includes(".")) whitelistDomains.push(d);
     } else if (line.startsWith("||")) {
       const m = line.match(/^\|\|([a-z0-9.-]+\.[a-z]{2,})/i);
-      if (m) blockedDomains.push(m[1].toLowerCase());
+      if (m) {
+        blockedDomains.push(m[1].toLowerCase());
+      } else {
+        const mw = line.match(/^\|\|([a-z0-9.*-]+\.[a-z]{2,})/i);
+        if (mw && mw[1].includes("*")) {
+          wildcardDomains.push(mw[1].toLowerCase());
+        }
+      }
     } else if (line.startsWith("##")) {
       const sel = line.slice(2).trim();
       if (sel) cosmeticSelectors.push(sel);
@@ -368,23 +450,33 @@ export function parseCustomFilters(rawText) {
   return {
     count,
     blockedDomains,
+    wildcardDomains,
     whitelistDomains,
+    exactWhitelistHosts,
     cosmeticSelectors,
   };
 }
 
 export async function fetchAndUpdateFilterLists(enabledIds) {
-  const targets = FILTER_LIST_CATALOG.filter((item) => enabledIds.includes(item.id));
+  // Prioritize DNS filter lists first so AdGuard SDNS gets full domain capacity
+  const targets = FILTER_LIST_CATALOG.filter((item) => enabledIds.includes(item.id)).sort(
+    (a, b) => (b.isDnsFilter ? 1 : 0) - (a.isDnsFilter ? 1 : 0)
+  );
+
   const perListRuleCounts = {};
   const mergedDomains = new Set();
+  const mergedWildcardDomains = new Set();
   const mergedWhitelist = new Set();
+  const mergedExactWhitelist = new Set();
+  const mergedWildcardWhitelist = new Set();
   const mergedCosmetic = new Set();
   let successCount = 0;
 
   await Promise.all(
     targets.map(async (list) => {
       const controller = new AbortController();
-      const timer = setTimeout(() => controller.abort(), 12000);
+      const timeoutMs = list.isDnsFilter ? 18000 : 12000;
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
       try {
         const res = await fetch(list.url, { signal: controller.signal });
         if (!res.ok) {
@@ -392,15 +484,26 @@ export async function fetchAndUpdateFilterLists(enabledIds) {
         }
         const text = await res.text();
         const parsed = parseFilterListText(text, {
-          maxDomains: 1800,
-          maxCosmetic: 80,
+          maxDomains: list.maxDomains || 1800,
+          maxCosmetic: list.isDnsFilter ? 0 : 80,
+          maxWhitelist: list.isDnsFilter ? 1200 : 400,
+          maxWildcards: 120,
         });
         perListRuleCounts[list.id] = parsed.totalRuleCount || list.defaultRules;
         parsed.blockedDomains.forEach((d) => {
-          if (mergedDomains.size < 12000) mergedDomains.add(d);
+          if (mergedDomains.size < 35000) mergedDomains.add(d);
+        });
+        parsed.wildcardDomains.forEach((w) => {
+          if (mergedWildcardDomains.size < 200) mergedWildcardDomains.add(w);
         });
         parsed.whitelistDomains.forEach((d) => {
-          if (mergedWhitelist.size < 800) mergedWhitelist.add(d);
+          if (mergedWhitelist.size < 2000) mergedWhitelist.add(d);
+        });
+        parsed.exactWhitelistHosts.forEach((h) => {
+          if (mergedExactWhitelist.size < 500) mergedExactWhitelist.add(h);
+        });
+        parsed.wildcardWhitelistDomains.forEach((w) => {
+          if (mergedWildcardWhitelist.size < 100) mergedWildcardWhitelist.add(w);
         });
         parsed.cosmeticSelectors.forEach((s) => {
           if (mergedCosmetic.size < 400) mergedCosmetic.add(s);
@@ -420,7 +523,10 @@ export async function fetchAndUpdateFilterLists(enabledIds) {
     updatedAt: Date.now(),
     perListRuleCounts,
     blockedDomains: Array.from(mergedDomains),
+    wildcardDomains: Array.from(mergedWildcardDomains),
     whitelistDomains: Array.from(mergedWhitelist),
+    exactWhitelistHosts: Array.from(mergedExactWhitelist),
+    wildcardWhitelistDomains: Array.from(mergedWildcardWhitelist),
     cosmeticSelectors: Array.from(mergedCosmetic),
   };
 }

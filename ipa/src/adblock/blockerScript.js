@@ -2,6 +2,14 @@ import {
   CORE_BLOCKED_DOMAINS,
   CORE_COSMETIC_SELECTORS,
 } from "./filterLists";
+import {
+  ADGUARD_SDNS_BLOCKED_DOMAINS,
+  ADGUARD_SDNS_WILDCARD_DOMAINS,
+  ADGUARD_SDNS_PATH_RULES,
+  ADGUARD_SDNS_WHITELIST_DOMAINS,
+  ADGUARD_SDNS_EXACT_WHITELIST_HOSTS,
+  ADGUARD_SDNS_WILDCARD_WHITELIST_DOMAINS,
+} from "./adguardSdnsBuiltIn";
 
 export function extractHostname(url) {
   if (!url || typeof url !== "string") return "";
@@ -30,43 +38,165 @@ export function isDomainInSet(hostname, domainSet) {
   return false;
 }
 
+function compileWildcardDomainRegex(pattern) {
+  try {
+    const escaped = String(pattern || "")
+      .trim()
+      .toLowerCase()
+      .replace(/[.+?^${}()|[\]\\]/g, "\\$&")
+      .replace(/\*/g, "[^/]*");
+    if (!escaped) return null;
+    return new RegExp(`(^|\\.)${escaped}$`, "i");
+  } catch (_e) {
+    return null;
+  }
+}
+
+function matchesAnyRegex(hostname, regexList) {
+  if (!hostname || !regexList || regexList.length === 0) return false;
+  for (let i = 0; i < regexList.length; i++) {
+    if (regexList[i].test(hostname)) return true;
+  }
+  return false;
+}
+
+function matchesAnyPathRule(url, pathRules) {
+  if (!url || !pathRules || pathRules.length === 0) return false;
+  const lower = url.toLowerCase().replace(/^https?:\/\//, "");
+  for (let i = 0; i < pathRules.length; i++) {
+    const rule = pathRules[i];
+    if (lower.startsWith(rule) || lower.includes(`.${rule}`)) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function buildActiveRuleBundle({
+  adguardSdnsEnabled = true,
   remoteDomains = [],
+  remoteWildcardDomains = [],
   remoteWhitelist = [],
+  remoteExactWhitelist = [],
+  remoteWildcardWhitelist = [],
   remoteCosmetic = [],
-  customParsed = { blockedDomains: [], whitelistDomains: [], cosmeticSelectors: [] },
+  customParsed = {
+    blockedDomains: [],
+    wildcardDomains: [],
+    whitelistDomains: [],
+    exactWhitelistHosts: [],
+    cosmeticSelectors: [],
+  },
 }) {
   const blockedSet = new Set(CORE_BLOCKED_DOMAINS);
+  const wildcardSet = new Set();
+  const pathRuleSet = new Set();
+  const whitelistSet = new Set();
+  const exactWhitelistSet = new Set();
+  const wildcardWhitelistSet = new Set();
+
+  if (adguardSdnsEnabled) {
+    for (let i = 0; i < ADGUARD_SDNS_BLOCKED_DOMAINS.length; i++) {
+      blockedSet.add(ADGUARD_SDNS_BLOCKED_DOMAINS[i]);
+    }
+    for (let i = 0; i < ADGUARD_SDNS_WILDCARD_DOMAINS.length; i++) {
+      wildcardSet.add(ADGUARD_SDNS_WILDCARD_DOMAINS[i]);
+    }
+    for (let i = 0; i < ADGUARD_SDNS_PATH_RULES.length; i++) {
+      pathRuleSet.add(ADGUARD_SDNS_PATH_RULES[i]);
+    }
+    for (let i = 0; i < ADGUARD_SDNS_WHITELIST_DOMAINS.length; i++) {
+      whitelistSet.add(ADGUARD_SDNS_WHITELIST_DOMAINS[i]);
+    }
+    for (let i = 0; i < ADGUARD_SDNS_EXACT_WHITELIST_HOSTS.length; i++) {
+      exactWhitelistSet.add(ADGUARD_SDNS_EXACT_WHITELIST_HOSTS[i]);
+    }
+    for (let i = 0; i < ADGUARD_SDNS_WILDCARD_WHITELIST_DOMAINS.length; i++) {
+      wildcardWhitelistSet.add(ADGUARD_SDNS_WILDCARD_WHITELIST_DOMAINS[i]);
+    }
+  }
+
   for (let i = 0; i < remoteDomains.length; i++) {
     blockedSet.add(remoteDomains[i]);
   }
-  for (let i = 0; i < customParsed.blockedDomains.length; i++) {
+  for (let i = 0; i < (customParsed.blockedDomains || []).length; i++) {
     blockedSet.add(customParsed.blockedDomains[i]);
   }
 
-  const whitelistSet = new Set();
+  for (let i = 0; i < remoteWildcardDomains.length; i++) {
+    wildcardSet.add(remoteWildcardDomains[i]);
+  }
+  for (let i = 0; i < (customParsed.wildcardDomains || []).length; i++) {
+    wildcardSet.add(customParsed.wildcardDomains[i]);
+  }
+
   for (let i = 0; i < remoteWhitelist.length; i++) {
     whitelistSet.add(remoteWhitelist[i]);
   }
-  for (let i = 0; i < customParsed.whitelistDomains.length; i++) {
+  for (let i = 0; i < (customParsed.whitelistDomains || []).length; i++) {
     whitelistSet.add(customParsed.whitelistDomains[i]);
+  }
+
+  for (let i = 0; i < remoteExactWhitelist.length; i++) {
+    exactWhitelistSet.add(remoteExactWhitelist[i]);
+  }
+  for (let i = 0; i < (customParsed.exactWhitelistHosts || []).length; i++) {
+    exactWhitelistSet.add(customParsed.exactWhitelistHosts[i]);
+  }
+
+  for (let i = 0; i < remoteWildcardWhitelist.length; i++) {
+    wildcardWhitelistSet.add(remoteWildcardWhitelist[i]);
   }
 
   const cosmeticSet = new Set(CORE_COSMETIC_SELECTORS);
   for (let i = 0; i < remoteCosmetic.length; i++) {
     cosmeticSet.add(remoteCosmetic[i]);
   }
-  for (let i = 0; i < customParsed.cosmeticSelectors.length; i++) {
+  for (let i = 0; i < (customParsed.cosmeticSelectors || []).length; i++) {
     cosmeticSet.add(customParsed.cosmeticSelectors[i]);
   }
 
+  const wildcardArray = Array.from(wildcardSet);
+  const wildcardWhitelistArray = Array.from(wildcardWhitelistSet);
+  const pathRulesArray = Array.from(pathRuleSet);
+
+  const wildcardRegexes = wildcardArray
+    .map(compileWildcardDomainRegex)
+    .filter(Boolean);
+  const wildcardWhitelistRegexes = wildcardWhitelistArray
+    .map(compileWildcardDomainRegex)
+    .filter(Boolean);
+
   return {
     blockedSet,
+    wildcardSet,
+    wildcardRegexes,
+    pathRulesArray,
     whitelistSet,
+    exactWhitelistSet,
+    wildcardWhitelistRegexes,
     blockedArray: Array.from(blockedSet),
+    wildcardArray,
     whitelistArray: Array.from(whitelistSet),
+    exactWhitelistArray: Array.from(exactWhitelistSet),
+    wildcardWhitelistArray,
     cosmeticArray: Array.from(cosmeticSet),
   };
+}
+
+function isHostWhitelisted(hostname, ruleBundle) {
+  if (!hostname || !ruleBundle) return false;
+  const lower = hostname.toLowerCase();
+  if (ruleBundle.exactWhitelistSet && ruleBundle.exactWhitelistSet.has(lower)) {
+    return true;
+  }
+  if (isDomainInSet(lower, ruleBundle.whitelistSet)) {
+    return true;
+  }
+  if (matchesAnyRegex(lower, ruleBundle.wildcardWhitelistRegexes)) {
+    return true;
+  }
+  return false;
 }
 
 export function shouldBlockNavigationUrl(url, currentHost, config, ruleBundle) {
@@ -80,14 +210,20 @@ export function shouldBlockNavigationUrl(url, currentHost, config, ruleBundle) {
   const targetHost = extractHostname(url);
   if (!targetHost) return false;
 
-  if (isDomainInSet(currentHost, ruleBundle.whitelistSet)) {
+  if (isHostWhitelisted(currentHost, ruleBundle)) {
     return false;
   }
-  if (isDomainInSet(targetHost, ruleBundle.whitelistSet)) {
+  if (isHostWhitelisted(targetHost, ruleBundle)) {
     return false;
   }
 
   if (isDomainInSet(targetHost, ruleBundle.blockedSet)) {
+    return true;
+  }
+  if (matchesAnyRegex(targetHost, ruleBundle.wildcardRegexes)) {
+    return true;
+  }
+  if (matchesAnyPathRule(url, ruleBundle.pathRulesArray)) {
     return true;
   }
 
@@ -101,7 +237,11 @@ export function getAdBlockInjectedJS(config, ruleBundle) {
     collapseAdSpaces: Boolean(config.collapseAdSpaces),
     blockPopupsAndSticky: Boolean(config.blockPopupsAndSticky),
     blockedDomains: ruleBundle ? ruleBundle.blockedArray : CORE_BLOCKED_DOMAINS,
+    wildcardDomains: ruleBundle ? ruleBundle.wildcardArray : [],
+    pathRules: ruleBundle ? ruleBundle.pathRulesArray : [],
     whitelistDomains: ruleBundle ? ruleBundle.whitelistArray : [],
+    exactWhitelistHosts: ruleBundle ? ruleBundle.exactWhitelistArray : [],
+    wildcardWhitelistDomains: ruleBundle ? ruleBundle.wildcardWhitelistArray : [],
     cosmeticSelectors: ruleBundle ? ruleBundle.cosmeticArray : CORE_COSMETIC_SELECTORS,
   };
 
@@ -121,8 +261,30 @@ export function getAdBlockInjectedJS(config, ruleBundle) {
         return s;
       }
 
+      function toWildcardRegexList(arr) {
+        var out = [];
+        if (!arr) return out;
+        for (var i = 0; i < arr.length; i++) {
+          try {
+            var escaped = String(arr[i] || "")
+              .trim()
+              .toLowerCase()
+              .replace(/[.+?^$()|[\\]\\\\{}]/g, "\\\\$&")
+              .replace(/\\*/g, "[^/]*");
+            if (escaped) {
+              out.push(new RegExp("(^|\\\\.)" + escaped + "$", "i"));
+            }
+          } catch (e) {}
+        }
+        return out;
+      }
+
       window.__SAFARI2_BLOCKED_SET__ = toSet(CFG.blockedDomains);
+      window.__SAFARI2_WILDCARD_BLOCK_RE__ = toWildcardRegexList(CFG.wildcardDomains);
+      window.__SAFARI2_PATH_RULES__ = CFG.pathRules || [];
       window.__SAFARI2_WHITELIST_SET__ = toSet(CFG.whitelistDomains);
+      window.__SAFARI2_EXACT_WHITELIST_SET__ = toSet(CFG.exactWhitelistHosts);
+      window.__SAFARI2_WILDCARD_WHITELIST_RE__ = toWildcardRegexList(CFG.wildcardWhitelistDomains);
 
       var VAST_URL_RE = /(\\/vast(\\.xml|\\?|$)|\\/vmap|\\/vpaid|preroll|midroll|adtag|adserver|pubads\\.g\\.doubleclick|imasdk\\.googleapis|syndication\\.exdynsrv|realsrv\\.com|magsrv\\.com|tsyndicate\\.com|vast_url|vastTag)/i;
       var SKIP_TEXT_RE = /^(bỏ qua(\\s+quảng cáo)?(\\s+sau.*)?|skip\\s*ad(s)?|skip\\s+in\\s*\\d+|đóng\\s+quảng cáo|tắt\\s+quảng cáo|skip\\s*»?|»\\s*skip)/i;
@@ -151,9 +313,44 @@ export function getAdBlockInjectedJS(config, ruleBundle) {
         return false;
       }
 
+      function hostMatchesRegexList(host, list) {
+        if (!host || !list || list.length === 0) return false;
+        for (var i = 0; i < list.length; i++) {
+          if (list[i].test(host)) return true;
+        }
+        return false;
+      }
+
+      function urlMatchesPathRules(urlStr) {
+        var rules = window.__SAFARI2_PATH_RULES__;
+        if (!urlStr || !rules || rules.length === 0) return false;
+        var cleaned = String(urlStr).toLowerCase().replace(/^https?:\\/\\//, "");
+        for (var i = 0; i < rules.length; i++) {
+          var r = rules[i];
+          if (cleaned.indexOf(r) === 0 || cleaned.indexOf("." + r) !== -1) {
+            return true;
+          }
+        }
+        return false;
+      }
+
+      function isHostWhitelisted(host) {
+        if (!host) return false;
+        if (window.__SAFARI2_EXACT_WHITELIST_SET__ && window.__SAFARI2_EXACT_WHITELIST_SET__[host]) {
+          return true;
+        }
+        if (hostInMap(host, window.__SAFARI2_WHITELIST_SET__)) {
+          return true;
+        }
+        if (hostMatchesRegexList(host, window.__SAFARI2_WILDCARD_WHITELIST_RE__)) {
+          return true;
+        }
+        return false;
+      }
+
       function isSiteWhitelisted() {
         var host = (window.location.hostname || "").toLowerCase();
-        return hostInMap(host, window.__SAFARI2_WHITELIST_SET__);
+        return isHostWhitelisted(host);
       }
 
       function isVastUrl(urlStr) {
@@ -168,8 +365,11 @@ export function getAdBlockInjectedJS(config, ruleBundle) {
         if (isVastUrl(urlStr)) return true;
         var host = getHost(urlStr);
         if (!host) return false;
-        if (hostInMap(host, window.__SAFARI2_WHITELIST_SET__)) return false;
-        return hostInMap(host, window.__SAFARI2_BLOCKED_SET__);
+        if (isHostWhitelisted(host)) return false;
+        if (hostInMap(host, window.__SAFARI2_BLOCKED_SET__)) return true;
+        if (hostMatchesRegexList(host, window.__SAFARI2_WILDCARD_BLOCK_RE__)) return true;
+        if (urlMatchesPathRules(urlStr)) return true;
+        return false;
       }
 
       var pendingReport = 0;

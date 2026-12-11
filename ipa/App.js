@@ -47,13 +47,17 @@ const DEFAULT_CONFIG = {
   blockPopupsAndSticky: true,
   enabledFilterIds: DEFAULT_ENABLED_FILTER_IDS,
   customFiltersText: "",
+  adguardSdnsMigrated: true,
 };
 
 const DEFAULT_CACHE = {
   updatedAt: null,
   perListRuleCounts: {},
   blockedDomains: [],
+  wildcardDomains: [],
   whitelistDomains: [],
+  exactWhitelistHosts: [],
+  wildcardWhitelistDomains: [],
   cosmeticSelectors: [],
 };
 
@@ -89,7 +93,7 @@ export default function App() {
   const [dnsModalVisible, setDnsModalVisible] = useState(false);
   const [isUpdatingFilters, setIsUpdatingFilters] = useState(false);
 
-  // Load persisted AdBlock config & cached filter rules
+  // Load persisted AdBlock config & cached filter rules (with one-time AdGuard SDNS migration)
   useEffect(() => {
     let mounted = true;
     (async () => {
@@ -100,7 +104,15 @@ export default function App() {
         ]);
         if (mounted && rawCfg) {
           const parsed = JSON.parse(rawCfg);
-          setConfig({ ...DEFAULT_CONFIG, ...parsed });
+          const merged = { ...DEFAULT_CONFIG, ...parsed };
+          if (!parsed.adguardSdnsMigrated) {
+            const ids = new Set(merged.enabledFilterIds || []);
+            ids.add("adguard-sdns");
+            ids.add("adguard-sdns-popup");
+            merged.enabledFilterIds = Array.from(ids);
+            merged.adguardSdnsMigrated = true;
+          }
+          setConfig(merged);
         }
         if (mounted && rawCache) {
           const parsedCache = JSON.parse(rawCache);
@@ -170,15 +182,26 @@ export default function App() {
     [config.customFiltersText]
   );
 
+  const adguardSdnsEnabled = useMemo(
+    () =>
+      config.enabledFilterIds.includes("adguard-sdns") ||
+      config.enabledFilterIds.includes("adguard-sdns-popup"),
+    [config.enabledFilterIds]
+  );
+
   const ruleBundle = useMemo(
     () =>
       buildActiveRuleBundle({
+        adguardSdnsEnabled,
         remoteDomains: filterCache.blockedDomains,
+        remoteWildcardDomains: filterCache.wildcardDomains,
         remoteWhitelist: filterCache.whitelistDomains,
+        remoteExactWhitelist: filterCache.exactWhitelistHosts,
+        remoteWildcardWhitelist: filterCache.wildcardWhitelistDomains,
         remoteCosmetic: filterCache.cosmeticSelectors,
         customParsed,
       }),
-    [filterCache, customParsed]
+    [adguardSdnsEnabled, filterCache, customParsed]
   );
 
   const injectedJS = useMemo(
@@ -310,7 +333,10 @@ export default function App() {
           ...result.perListRuleCounts,
         },
         blockedDomains: result.blockedDomains,
+        wildcardDomains: result.wildcardDomains,
         whitelistDomains: result.whitelistDomains,
+        exactWhitelistHosts: result.exactWhitelistHosts,
+        wildcardWhitelistDomains: result.wildcardWhitelistDomains,
         cosmeticSelectors: result.cosmeticSelectors,
       };
       setFilterCache(nextCache);
